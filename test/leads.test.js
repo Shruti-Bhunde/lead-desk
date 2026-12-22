@@ -349,7 +349,7 @@ test('BUG 5: migration 005 backfills NULL note content without overwriting exist
   );
 
   const ran = migrate(db);
-  assert.deepEqual(ran, ['005_backfill_note_content.sql']);
+  assert.ok(ran.includes('005_backfill_note_content.sql'));
 
   const server = await new Promise((resolve) => {
     const s = createApp({ db }).listen(0, () => resolve(s));
@@ -385,4 +385,104 @@ test('BUG 5: seed.js populates both body and content for seeded notes', () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('BUG 6: repeated submissions with the same submission_id create one lead and send one email', async () => {
+  const t = await startTestServer();
+  const payload = {
+    name: 'Meera',
+    email: 'meera@mail.example',
+    message: 'Need a quote',
+    submission_id: 'sub-repeat-1',
+  };
+
+  const first = await t.request('/api/leads', { method: 'POST', body: payload });
+  const second = await t.request('/api/leads', { method: 'POST', body: payload });
+
+  const leadsCount = t.db.prepare('SELECT COUNT(*) AS n FROM leads').get().n;
+  const outboxCount = t.db.prepare('SELECT COUNT(*) AS n FROM outbox').get().n;
+  await t.close();
+
+  assert.equal(first.status, 201);
+  assert.equal(second.status, 200);
+  assert.equal(second.body.id, first.body.id);
+  assert.equal(leadsCount, 1);
+  assert.equal(outboxCount, 1);
+});
+
+test('BUG 6: concurrent submissions with the same submission_id create one lead and send one email', async () => {
+  const t = await startTestServer();
+  const payload = {
+    name: 'Kabir',
+    email: 'kabir@mail.example',
+    message: 'Call me back',
+    submission_id: 'sub-concurrent-1',
+  };
+
+  const [a, b] = await Promise.all([
+    t.request('/api/leads', { method: 'POST', body: payload }),
+    t.request('/api/leads', { method: 'POST', body: payload }),
+  ]);
+
+  const leadsCount = t.db.prepare('SELECT COUNT(*) AS n FROM leads').get().n;
+  const outboxCount = t.db.prepare('SELECT COUNT(*) AS n FROM outbox').get().n;
+  await t.close();
+
+  assert.equal(leadsCount, 1);
+  assert.equal(outboxCount, 1);
+  assert.deepEqual([a.status, b.status].sort(), [200, 201]);
+  assert.equal(a.body.id, b.body.id);
+});
+
+test('BUG 6: different submission_ids create separate leads', async () => {
+  const t = await startTestServer();
+  const first = await t.request('/api/leads', {
+    method: 'POST',
+    body: { name: 'A', email: 'a@mail.example', message: 'One', submission_id: 'sub-a' },
+  });
+  const second = await t.request('/api/leads', {
+    method: 'POST',
+    body: { name: 'B', email: 'b@mail.example', message: 'Two', submission_id: 'sub-b' },
+  });
+
+  const leadsCount = t.db.prepare('SELECT COUNT(*) AS n FROM leads').get().n;
+  const outboxCount = t.db.prepare('SELECT COUNT(*) AS n FROM outbox').get().n;
+  await t.close();
+
+  assert.equal(first.status, 201);
+  assert.equal(second.status, 201);
+  assert.notEqual(first.body.id, second.body.id);
+  assert.equal(leadsCount, 2);
+  assert.equal(outboxCount, 2);
+});
+
+test('BUG 6: migration 006 deduplicates existing submission_ids without deleting leads', () => {
+  const db = openDb(':memory:');
+  db.exec('CREATE TABLE schema_migrations (name TEXT PRIMARY KEY, applied_at TEXT NOT NULL)');
+  const preMigrations = [
+    '001_init.sql',
+    '002_notes.sql',
+    '003_notes_content.sql',
+    '004_indexes.sql',
+    '005_backfill_note_content.sql',
+  ];
+  for (const name of preMigrations) {
+    db.exec(readFileSync(`server/migrations/${name}`, 'utf8'));
+    db.prepare('INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)').run(name, new Date().toISOString());
+  }
+
+  const insert = db.prepare('INSERT INTO leads (name, email, message, submission_id) VALUES (?, ?, ?, ?)');
+  const firstId = Number(insert.run('First', 'a@mail.example', 'Hi', 'dup-id').lastInsertRowid);
+  const secondId = Number(insert.run('Second', 'a@mail.example', 'Hi', 'dup-id').lastInsertRowid);
+  insert.run('Null 1', 'n1@mail.example', 'Hi', null);
+  insert.run('Null 2', 'n2@mail.example', 'Hi', null);
+
+  const ran = migrate(db);
+  assert.ok(ran.includes('006_unique_submission_id.sql'));
+
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM leads').get().n, 4);
+  assert.equal(db.prepare('SELECT submission_id FROM leads WHERE id = ?').get(firstId).submission_id, 'dup-id');
+  assert.equal(db.prepare('SELECT submission_id FROM leads WHERE id = ?').get(secondId).submission_id, null);
+  assert.throws(() => insert.run('Third', 'a@mail.example', 'Hi', 'dup-id'), /UNIQUE/);
+  db.close();
 });
