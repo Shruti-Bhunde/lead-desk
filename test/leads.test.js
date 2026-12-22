@@ -1,8 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { startTestServer, addUser } from './helpers.js';
 import { createApp } from '../server/app.js';
+import { openDb, migrate } from '../server/db.js';
 import { digestWindow } from '../server/lib/digest.js';
 
 test('health check responds', async () => {
@@ -306,4 +310,79 @@ test('BUG 4: enforces team-based access across list, detail, and notes endpoints
   assert.equal((await t.request(`/api/leads/${salesUnassigned}`, { userId: 4 })).status, 200);
 
   await t.close();
+});
+
+test('BUG 5: migration 005 backfills NULL note content without overwriting existing content', async () => {
+  const db = openDb(':memory:');
+  db.exec('CREATE TABLE schema_migrations (name TEXT PRIMARY KEY, applied_at TEXT NOT NULL)');
+  const preMigrations = [
+    '001_init.sql',
+    '002_notes.sql',
+    '003_notes_content.sql',
+    '004_indexes.sql',
+  ];
+  for (const name of preMigrations) {
+    db.exec(readFileSync(`server/migrations/${name}`, 'utf8'));
+    db.prepare('INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)').run(name, new Date().toISOString());
+  }
+
+  addUser(db, { id: 1, role: 'admin', team: 'sales' });
+  const leadId = Number(
+    db
+      .prepare('INSERT INTO leads (name, email, message, team) VALUES (?, ?, ?, ?)')
+      .run('Asha', 'asha@mail.example', 'Hello', 'sales').lastInsertRowid,
+  );
+  // Legacy note left with content = NULL after migration 003.
+  db.prepare('INSERT INTO notes (lead_id, author_id, body, created_at) VALUES (?, ?, ?, ?)').run(
+    leadId,
+    1,
+    'Legacy follow-up note',
+    '2026-12-20T10:00:00.000Z',
+  );
+  // Newer note that already has non-null content distinct from body.
+  db.prepare('INSERT INTO notes (lead_id, author_id, body, content, created_at) VALUES (?, ?, ?, ?, ?)').run(
+    leadId,
+    1,
+    'Old body text',
+    'Existing updated content',
+    '2026-12-21T10:00:00.000Z',
+  );
+
+  const ran = migrate(db);
+  assert.deepEqual(ran, ['005_backfill_note_content.sql']);
+
+  const server = await new Promise((resolve) => {
+    const s = createApp({ db }).listen(0, () => resolve(s));
+  });
+  const res = await fetch(`http://127.0.0.1:${server.address().port}/api/leads/${leadId}`, {
+    headers: { 'x-user-id': '1' },
+  });
+  const body = await res.json();
+  await new Promise((r) => server.close(r));
+
+  assert.equal(res.status, 200);
+  assert.deepEqual(
+    body.notes.map((n) => n.text),
+    ['Legacy follow-up note', 'Existing updated content'],
+  );
+});
+
+test('BUG 5: seed.js populates both body and content for seeded notes', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lead-desk-seed-'));
+  const dbPath = join(dir, 'test.db');
+  try {
+    execFileSync(process.execPath, ['server/seed.js'], {
+      env: { ...process.env, DB_PATH: dbPath },
+    });
+    const db = openDb(dbPath);
+    const total = db.prepare('SELECT COUNT(*) AS n FROM notes').get().n;
+    const missing = db
+      .prepare('SELECT COUNT(*) AS n FROM notes WHERE content IS NULL OR content != body')
+      .get().n;
+    db.close();
+    assert.ok(total > 0, 'Expected seeded notes');
+    assert.equal(missing, 0, 'Expected all seeded notes to have content matching body');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
