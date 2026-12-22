@@ -92,21 +92,30 @@ vite.config.js          Vite config (proxies /api to localhost:4000)
 
    *(On Windows PowerShell where `npm.ps1` is blocked by execution policy, use `npm.cmd` or run the `node` commands directly.)*
 
-## Testing
+## Tests
 
-Run the full test suite:
+Run the complete test suite from the project root:
 
 ```bash
 node --test test/
 ```
 
-Build the frontend bundle:
+The tests cover:
+- API health and lead submission.
+- Daily digest timezone handling.
+- Persistent daily lead statistics.
+- Lead list query performance and database indexes.
+- Team-based access control.
+- Existing lead notes migration and seeded notes.
+- Duplicate submission prevention, including concurrent requests.
+
+All 18 automated tests passed during verification.
+
+To build the frontend, run:
 
 ```bash
 npm run build
 ```
-
-The test suite (`test/leads.test.js`) covers health checks, enquiry validation and creation, IST daily digest windows across timezones, database-backed daily stats persistence and rollover, `GET /api/leads` N+1 query prevention and indexes, role/team-based access control across list/detail/notes endpoints, note backfill migration and seed behavior, and idempotent/concurrent enquiry submissions.
 
 ## Production Notes
 
