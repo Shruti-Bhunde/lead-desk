@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { startTestServer, addUser } from './helpers.js';
+import { createApp } from '../server/app.js';
 import { digestWindow } from '../server/lib/digest.js';
 
 test('health check responds', async () => {
@@ -128,4 +129,67 @@ test('BUG 1: digestWindow handles IST midnight and year boundaries', () => {
   assert.equal(newYear.ymd, '2026-12-31');
   assert.equal(newYear.start.toISOString(), '2026-12-30T18:30:00.000Z');
   assert.equal(newYear.end.toISOString(), '2026-12-31T18:29:59.999Z');
+});
+
+test('BUG 2: leadsToday persists across new app instances sharing the same database', async () => {
+  const first = await startTestServer();
+  const created = await first.request('/api/leads', {
+    method: 'POST',
+    body: { name: 'Riya', email: 'riya@mail.example', message: 'Hello' },
+  });
+  assert.equal(created.status, 201);
+
+  const firstStats = await first.request('/api/stats');
+  assert.equal(firstStats.status, 200);
+  assert.equal(firstStats.body.leadsToday, 1);
+
+  // Simulate a restart or another Lambda instance using the same DB.
+  const secondServer = await new Promise((resolve) => {
+    const s = createApp({ db: first.db }).listen(0, () => resolve(s));
+  });
+  const secondRes = await fetch(`http://127.0.0.1:${secondServer.address().port}/api/stats`);
+  const secondBody = await secondRes.json();
+
+  await new Promise((r) => secondServer.close(r));
+  await first.close();
+
+  assert.equal(secondRes.status, 200);
+  assert.equal(secondBody.leadsToday, 1);
+});
+
+test('BUG 2: leadsToday rolls over at IST midnight regardless of process timezone', () => {
+  const script = `
+    import { openDb, migrate } from './server/db.js';
+    import { createApp } from './server/app.js';
+
+    const db = openDb(':memory:');
+    migrate(db);
+    const insert = db.prepare(
+      'INSERT INTO leads (name, email, message, team, created_at) VALUES (?, ?, ?, ?, ?)'
+    );
+    insert.run('Before Dec 21', 'a@mail.example', 'Hi', 'sales', '2026-12-20T18:29:59.999Z');
+    insert.run('Dec 21 Start', 'b@mail.example', 'Hi', 'sales', '2026-12-20T18:30:00.000Z');
+    insert.run('Dec 21 End', 'c@mail.example', 'Hi', 'sales', '2026-12-21T18:29:59.999Z');
+    insert.run('Dec 22 Start', 'd@mail.example', 'Hi', 'sales', '2026-12-21T18:30:00.000Z');
+
+    let now = new Date('2026-12-21T18:29:59.999Z'); // 2026-12-21 23:59:59.999 IST
+    const server = await new Promise((resolve) => {
+      const s = createApp({ db, clock: () => now }).listen(0, () => resolve(s));
+    });
+    const base = 'http://127.0.0.1:' + server.address().port;
+
+    const beforeMidnight = await (await fetch(base + '/api/stats')).json();
+    now = new Date('2026-12-21T18:30:00.000Z'); // 2026-12-22 00:00:00.000 IST
+    const afterMidnight = await (await fetch(base + '/api/stats')).json();
+
+    await new Promise((r) => server.close(r));
+    console.log(JSON.stringify({ beforeMidnight, afterMidnight }));
+  `;
+  const out = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+    env: { ...process.env, TZ: 'UTC' },
+    encoding: 'utf8',
+  });
+  const { beforeMidnight, afterMidnight } = JSON.parse(out);
+  assert.equal(beforeMidnight.leadsToday, 2);
+  assert.equal(afterMidnight.leadsToday, 1);
 });
