@@ -193,3 +193,117 @@ test('BUG 2: leadsToday rolls over at IST midnight regardless of process timezon
   assert.equal(beforeMidnight.leadsToday, 2);
   assert.equal(afterMidnight.leadsToday, 1);
 });
+
+test('BUG 3: GET /api/leads avoids N+1 queries and returns accurate owner_name and notes_count', async () => {
+  const t = await startTestServer();
+  addUser(t.db, { id: 1, role: 'admin', team: 'sales' });
+  addUser(t.db, { id: 2, role: 'member', team: 'sales' });
+
+  const insertLead = t.db.prepare(
+    'INSERT INTO leads (name, email, phone, message, team, owner_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+  );
+  const insertNote = t.db.prepare('INSERT INTO notes (lead_id, author_id, body, content) VALUES (?, ?, ?, ?)');
+
+  for (let i = 0; i < 20; i++) {
+    const ownerId = i % 2 === 0 ? 2 : null;
+    const createdAt = new Date(Date.UTC(2026, 11, 20, 10, i, 0)).toISOString();
+    const { lastInsertRowid } = insertLead.run(
+      `Lead ${i}`,
+      `lead${i}@mail.example`,
+      null,
+      `Message ${i}`,
+      'sales',
+      ownerId,
+      createdAt,
+    );
+    for (let n = 0; n < i % 3; n++) {
+      insertNote.run(lastInsertRowid, 1, `Note ${n}`, `Note ${n}`);
+    }
+  }
+
+  let queryCount = 0;
+  const origPrepare = t.db.prepare.bind(t.db);
+  t.db.prepare = (sql) => {
+    queryCount += 1;
+    return origPrepare(sql);
+  };
+
+  const res = await t.request('/api/leads', { userId: 1 });
+  await t.close();
+
+  assert.equal(res.status, 200);
+  assert.equal(res.body.length, 20);
+  // 1 query for requireUser + 1 query for the leads list (no per-lead queries).
+  assert.equal(queryCount, 2, `Expected 2 queries (no N+1), got ${queryCount}`);
+
+  // Ordered newest first (Lead 19 -> Lead 0).
+  assert.equal(res.body[0].name, 'Lead 19');
+  assert.equal(res.body[0].owner_name, null);
+  assert.equal(res.body[0].notes_count, 19 % 3);
+
+  assert.equal(res.body[1].name, 'Lead 18');
+  assert.equal(res.body[1].owner_name, 'User 2');
+  assert.equal(res.body[1].notes_count, 18 % 3);
+});
+
+test('BUG 3: indexes exist for leads ordering, scoping, and note lookups', async () => {
+  const t = await startTestServer();
+  const names = t.db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%'")
+    .all()
+    .map((r) => r.name);
+  await t.close();
+
+  assert.ok(names.includes('idx_leads_created_at'), 'Missing idx_leads_created_at');
+  assert.ok(names.includes('idx_notes_lead_id'), 'Missing idx_notes_lead_id');
+  assert.ok(names.includes('idx_leads_team_owner'), 'Missing idx_leads_team_owner');
+});
+
+test('BUG 4: enforces team-based access across list, detail, and notes endpoints', async () => {
+  const t = await startTestServer();
+  addUser(t.db, { id: 1, role: 'admin', team: 'sales' });
+  addUser(t.db, { id: 2, role: 'manager', team: 'sales' });
+  addUser(t.db, { id: 3, role: 'manager', team: 'accounts' });
+  addUser(t.db, { id: 4, role: 'member', team: 'sales' });
+  addUser(t.db, { id: 5, role: 'member', team: 'accounts' });
+
+  const insertLead = t.db.prepare(
+    'INSERT INTO leads (name, email, message, team, owner_id) VALUES (?, ?, ?, ?, ?)',
+  );
+  const salesOwned = Number(insertLead.run('Sales Owned', 's1@mail.example', 'Hi', 'sales', 2).lastInsertRowid);
+  const salesUnassigned = Number(insertLead.run('Sales Open', 's2@mail.example', 'Hi', 'sales', null).lastInsertRowid);
+  const accountsLead = Number(insertLead.run('Accounts Lead', 'a1@mail.example', 'Hi', 'accounts', 5).lastInsertRowid);
+
+  // Admin sees all leads.
+  const adminList = await t.request('/api/leads', { userId: 1 });
+  assert.equal(adminList.body.length, 3);
+
+  // Sales manager sees only sales leads (not accounts).
+  const salesMgrList = await t.request('/api/leads', { userId: 2 });
+  assert.deepEqual(salesMgrList.body.map((l) => l.name).sort(), ['Sales Open', 'Sales Owned']);
+
+  // Accounts manager sees only accounts leads.
+  const accountsMgrList = await t.request('/api/leads', { userId: 3 });
+  assert.deepEqual(accountsMgrList.body.map((l) => l.name), ['Accounts Lead']);
+
+  // Sales member sees only unassigned or self-owned sales leads.
+  const salesMemberList = await t.request('/api/leads', { userId: 4 });
+  assert.deepEqual(salesMemberList.body.map((l) => l.name), ['Sales Open']);
+
+  // Detail & note endpoints enforce the same scope.
+  assert.equal((await t.request(`/api/leads/${accountsLead}`, { userId: 2 })).status, 404);
+  assert.equal(
+    (await t.request(`/api/leads/${accountsLead}/notes`, { method: 'POST', userId: 2, body: { text: 'Sneaky' } }))
+      .status,
+    404,
+  );
+  assert.equal((await t.request(`/api/leads/${accountsLead}`, { userId: 3 })).status, 200);
+  assert.equal((await t.request(`/api/leads/${salesOwned}`, { userId: 4 })).status, 404);
+  assert.equal(
+    (await t.request(`/api/leads/${salesOwned}/notes`, { method: 'POST', userId: 4, body: { text: 'Nope' } })).status,
+    404,
+  );
+  assert.equal((await t.request(`/api/leads/${salesUnassigned}`, { userId: 4 })).status, 200);
+
+  await t.close();
+});
